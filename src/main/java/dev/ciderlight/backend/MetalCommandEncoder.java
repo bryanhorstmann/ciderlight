@@ -5,6 +5,7 @@ import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.buffers.TransientMemory;
 import com.mojang.renderpearl.api.commands.GpuFence;
 import com.mojang.renderpearl.api.commands.GpuQueryPool;
+import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
@@ -249,74 +250,28 @@ public class MetalCommandEncoder implements CommandEncoderBackend {
     @Override
     public RenderPassBackend createRenderPass(final RenderPassDescriptor descriptor) {
         this.checkNotInPass("begin a render pass");
-        List<RenderPassDescriptor.Attachment<Optional<Vector4fc>>> colorAttachments = descriptor.colorAttachments();
-        int count = colorAttachments.size();
-        long[] colors = new long[count];
-        int[] mips = new int[count];
-        float[] clears = new float[Math.max(count, 1) * 4];
-        int clearMask = 0;
-        int width = 0;
-        int height = 0;
-        for (int i = 0; i < count; i++) {
-            RenderPassDescriptor.Attachment<Optional<Vector4fc>> attachment = colorAttachments.get(i);
-            if (attachment == null) {
-                continue;
-            }
-            MetalTextureView view = (MetalTextureView)attachment.textureView();
-            colors[i] = view.texture().handle();
-            mips[i] = view.baseMipLevel();
-            width = view.getWidth(0);
-            height = view.getHeight(0);
-            if (view.texture() == this.pendingColorClear && view.texture().getMipLevels() == 1) {
-                this.pendingColorClear = null;
-                clearMask |= 1 << i;
-                System.arraycopy(this.pendingColor, 0, clears, i * 4, 4);
-            }
-            if (attachment.clearValue().isPresent()) {
-                Vector4fc c = attachment.clearValue().get();
-                clearMask |= 1 << i;
-                clears[i * 4] = c.x();
-                clears[i * 4 + 1] = c.y();
-                clears[i * 4 + 2] = c.z();
-                clears[i * 4 + 3] = c.w();
-            }
-        }
-        RenderPassDescriptor.Attachment<OptionalDouble> depthAttachment = descriptor.depthAttachment();
-        long depth = 0L;
-        int depthMip = 0;
-        boolean clearDepth = false;
-        double clearDepthValue = 0.0;
-        if (depthAttachment != null) {
-            MetalTextureView view = (MetalTextureView)depthAttachment.textureView();
-            depth = view.texture().handle();
-            depthMip = view.baseMipLevel();
-            if (count == 0 || width == 0) {
-                width = view.getWidth(0);
-                height = view.getHeight(0);
-            }
-            if (view.texture() == this.pendingDepthClear && view.texture().getMipLevels() == 1) {
-                this.pendingDepthClear = null;
-                clearDepth = true;
-                clearDepthValue = this.pendingDepth;
-            }
-            if (depthAttachment.clearValue().isPresent()) {
-                clearDepth = true;
-                clearDepthValue = depthAttachment.clearValue().getAsDouble();
-            }
-        }
+        MetalPassLayout plan = MetalPassLayout.of(descriptor.layout());
+        GpuTextureView first = descriptor.attachments().getFirst().textureView();
+        int width = first.getWidth(0);
+        int height = first.getHeight(0);
+        int[] colorAttachments = plan.encoderColors(descriptor.layout(), 0);
+        int depthAttachment = plan.encoderDepth(descriptor.layout(), 0);
+        long color0 = colorAttachments.length > 0 && colorAttachments[0] >= 0
+            ? ((MetalTextureView)descriptor.attachments().get(colorAttachments[0]).textureView()).texture().handle() : 0L;
+        long depth = depthAttachment >= 0 ? ((MetalTextureView)descriptor.attachments().get(depthAttachment).textureView()).texture().handle() : 0L;
         if (MetalRenderPass.TRACE_ENABLED && this.tracing()) {
-            StringBuilder b = new StringBuilder("  PASS ").append(descriptor.label().get()).append(" colors=");
-            for (RenderPassDescriptor.Attachment<Optional<Vector4fc>> a : colorAttachments) {
-                b.append(a == null ? "-" : a.textureView().texture().getLabel() + "(" + a.textureView().texture().getFormat() + " " + width + "x" + height + ")").append(',');
+            StringBuilder b = new StringBuilder("  PASS ").append(descriptor.label().get()).append(plan.merged ? "" : " (split)").append(" attachments=");
+            for (RenderPassDescriptor.Attachment a : descriptor.attachments()) {
+                b.append(a.textureView().texture().getLabel()).append('(').append(a.textureView().texture().getFormat()).append(' ')
+                    .append(width).append('x').append(height).append(a.load() ? "" : " dontLoad").append(a.store() ? "" : " dontStore").append("),");
             }
-            b.append(" depth=").append(depthAttachment == null ? "-" : depthAttachment.textureView().texture().getLabel());
             this.trace(b.toString());
         }
-        boolean main = MetalShaders.ENABLED && depth != 0L && count == 1 && "Main".equals(descriptor.label().get());
+        boolean main = MetalShaders.ENABLED && depth != 0L && colorAttachments.length == 1 && "Main".equals(descriptor.label().get());
         long frame = this.frame();
         if (main) {
             long start = System.nanoTime();
-            this.device.shaders().prepareMain(frame, colors[0], depth, width, height);
+            this.device.shaders().prepareMain(frame, color0, depth, width, height);
             if (HitchTrace.ENABLED) {
                 HitchTrace.mark("main");
                 HitchTrace.add(HitchTrace.SHADERS, System.nanoTime() - start);
@@ -325,17 +280,150 @@ public class MetalCommandEncoder implements CommandEncoderBackend {
         if (MetalNative.GPU_PROFILE || HitchTrace.profiling()) {
             MetalNative.profileLabel(descriptor.label().get());
         }
-        long enc = MetalNative.passBegin(frame, colors, mips, clearMask, clears, depth, depthMip, clearDepth, clearDepthValue, width, height);
+        if (isPartial(descriptor)) {
+            this.clearRenderArea(descriptor);
+        }
+        long enc = this.beginSubpassEncoder(descriptor, plan, 0, width, height);
         boolean hand = MetalShaders.ENABLED && "Item in hand".equals(descriptor.label().get());
-        this.currentRenderPass = new MetalRenderPass(this.device, this, enc, descriptor.renderArea(), width, height, depthAttachment != null, main, hand);
+        this.currentRenderPass = new MetalRenderPass(
+            this.device, this, enc, descriptor.renderArea(), width, height, depthAttachment >= 0, main, hand, descriptor, plan
+        );
         if (hand) {
             this.device.shaders().bindHand(enc, width, height);
         }
         if (main) {
-            this.currentRenderPass.setMainTargets(colors[0], depth);
+            this.currentRenderPass.setMainTargets(color0, depth);
             this.device.shaders().bindFrame(enc);
         }
         return this.currentRenderPass;
+    }
+
+    /** Whether the pass is limited to a part of its attachments, such as one slot of the GUI's item atlas. */
+    private static boolean isPartial(final RenderPassDescriptor descriptor) {
+        return descriptor.renderArea() != null && !descriptor.renderArea().fillsTexture(descriptor.attachments().getFirst().textureView());
+    }
+
+    /**
+     * Clears the render area of a partial pass's attachments, ahead of the pass. Metal's load actions always cover the
+     * whole texture, while the pass's clear values must leave everything outside the render area alone. The stencil is
+     * not cleared: vanilla has no partial pass with one.
+     */
+    private void clearRenderArea(final RenderPassDescriptor descriptor) {
+        RenderPass.RenderArea area = descriptor.renderArea();
+        RenderPassDescriptor.Attachment depth = null;
+        for (RenderPassDescriptor.Attachment attachment : descriptor.attachments()) {
+            if (attachment.clearValue() != null && !attachment.textureView().texture().getFormat().hasColorAspect()) {
+                depth = attachment;
+            }
+        }
+        for (RenderPassDescriptor.Attachment color : descriptor.attachments()) {
+            if (color.clearValue() == null || !color.textureView().texture().getFormat().hasColorAspect()) {
+                continue;
+            }
+            // The depth goes along with the first color attachment of its mip level, to save a pass.
+            boolean both = depth != null && depth.textureView().baseMipLevel() == color.textureView().baseMipLevel();
+            this.clearRegion(color, both ? depth : null, area);
+            if (both) {
+                depth = null;
+            }
+        }
+        if (depth != null) {
+            this.clearRegion(null, depth, area);
+        }
+    }
+
+    private void clearRegion(
+        final RenderPassDescriptor.@Nullable Attachment color, final RenderPassDescriptor.@Nullable Attachment depth, final RenderPass.RenderArea area
+    ) {
+        Vector4fc c = color != null ? color.clearValue().color() : new org.joml.Vector4f();
+        MetalNative.clearRegion(
+            this.frame(), color != null ? handle(color.textureView().texture()) : 0L, depth != null ? handle(depth.textureView().texture()) : 0L,
+            (color != null ? color : depth).textureView().baseMipLevel(), area.x(), area.y(), area.width(), area.height(),
+            c.x(), c.y(), c.z(), c.w(), depth != null ? depth.clearValue().depth() : 0.0F
+        );
+    }
+
+    /**
+     * Opens the Metal encoder for one subpass of a pass: subpass 0 of a merged pass covers the whole pass. Load and
+     * store actions follow the descriptor at the first and last subpass that uses each attachment; in between, a split
+     * pass keeps them in memory. A queued full-texture clear of a loaded attachment becomes its load action. A partial
+     * pass loads and stores everything, for what lies outside its render area (clearRenderArea has done its clears).
+     */
+    long beginSubpassEncoder(final RenderPassDescriptor descriptor, final MetalPassLayout plan, final int subpass, final int width, final int height) {
+        int[] colorAttachments = plan.encoderColors(descriptor.layout(), subpass);
+        int depthAttachment = plan.encoderDepth(descriptor.layout(), subpass);
+        int[][] use = plan.merged ? null : plan.attachmentUse(descriptor.layout());
+        boolean partial = isPartial(descriptor);
+        int count = colorAttachments.length;
+        long[] colors = new long[count];
+        int[] mips = new int[count];
+        float[] clears = new float[Math.max(count, 1) * 4];
+        int clearMask = 0;
+        int discardMask = 0;
+        int storeDiscardMask = 0;
+        for (int i = 0; i < count; i++) {
+            int a = colorAttachments[i];
+            if (a < 0) {
+                continue;
+            }
+            RenderPassDescriptor.Attachment attachment = descriptor.attachments().get(a);
+            MetalTextureView view = (MetalTextureView)attachment.textureView();
+            colors[i] = view.texture().handle();
+            mips[i] = view.baseMipLevel();
+            boolean firstUse = use == null || use[0][a] == subpass;
+            boolean lastUse = use == null || use[1][a] == subpass;
+            if (firstUse) {
+                RenderPassDescriptor.Attachment.ClearValue clear = attachment.clearValue();
+                if (view.texture() == this.pendingColorClear && view.texture().getMipLevels() == 1) {
+                    this.pendingColorClear = null;
+                    clearMask |= 1 << i;
+                    System.arraycopy(this.pendingColor, 0, clears, i * 4, 4);
+                }
+                if (clear != null && !partial) {
+                    clearMask |= 1 << i;
+                    clears[i * 4] = clear.color().x();
+                    clears[i * 4 + 1] = clear.color().y();
+                    clears[i * 4 + 2] = clear.color().z();
+                    clears[i * 4 + 3] = clear.color().w();
+                } else if ((clearMask & (1 << i)) == 0 && !attachment.load() && !partial) {
+                    discardMask |= 1 << i;
+                }
+            }
+            if (lastUse && !attachment.store() && !partial) {
+                storeDiscardMask |= 1 << i;
+            }
+        }
+        long depth = 0L;
+        int depthMip = 0;
+        int depthFlags = 0;
+        double clearDepthValue = 0.0;
+        if (depthAttachment >= 0) {
+            RenderPassDescriptor.Attachment attachment = descriptor.attachments().get(depthAttachment);
+            MetalTextureView view = (MetalTextureView)attachment.textureView();
+            depth = view.texture().handle();
+            depthMip = view.baseMipLevel();
+            boolean firstUse = use == null || use[0][depthAttachment] == subpass;
+            boolean lastUse = use == null || use[1][depthAttachment] == subpass;
+            if (firstUse) {
+                if (view.texture() == this.pendingDepthClear && view.texture().getMipLevels() == 1) {
+                    this.pendingDepthClear = null;
+                    depthFlags |= MetalNative.DEPTH_CLEAR;
+                    clearDepthValue = this.pendingDepth;
+                }
+                if (attachment.clearValue() != null && !partial) {
+                    depthFlags |= MetalNative.DEPTH_CLEAR;
+                    clearDepthValue = attachment.clearValue().depth();
+                } else if ((depthFlags & MetalNative.DEPTH_CLEAR) == 0 && !attachment.load() && !partial) {
+                    depthFlags |= MetalNative.DEPTH_DONT_LOAD;
+                }
+            }
+            if (lastUse && !attachment.store() && !partial) {
+                depthFlags |= MetalNative.DEPTH_DONT_STORE;
+            }
+        }
+        return MetalNative.passBegin(
+            this.frame(), colors, mips, clearMask, discardMask, storeDiscardMask, clears, depth, depthMip, depthFlags, clearDepthValue, width, height
+        );
     }
 
     /**
@@ -395,22 +483,10 @@ public class MetalCommandEncoder implements CommandEncoderBackend {
     }
 
     @Override
-    public void clearColorAndDepthTextures(
-        final GpuTexture colorTexture, final Vector4fc clearColor, final GpuTexture depthTexture, final double clearDepth,
-        final int regionX, final int regionY, final int regionWidth, final int regionHeight, final int mipLevel
-    ) {
-        this.checkNotInPass("clear");
-        MetalNative.clearRegion(
-            this.frame(), handle(colorTexture), handle(depthTexture), mipLevel, regionX, regionY, regionWidth, regionHeight,
-            clearColor.x(), clearColor.y(), clearColor.z(), clearColor.w(), (float)clearDepth
-        );
-    }
-
-    /** NeoForge adds this to CommandEncoderBackend; with Fabric nothing calls it. */
-    public void clearStencilTexture(final GpuTexture texture, final int value) {
+    public void clearStencilTexture(final GpuTexture texture, final byte value) {
         this.checkNotInPass("clear");
         this.flushPendingDepthClear(); // a depth clear queued before this one also clears the stencil
-        MetalNative.clearStencil(this.rawFrame(), ((MetalTexture)texture).handle(), value);
+        MetalNative.clearStencil(this.rawFrame(), ((MetalTexture)texture).handle(), value & 0xFF);
     }
 
     @Override
@@ -493,21 +569,16 @@ public class MetalCommandEncoder implements CommandEncoderBackend {
     }
 
     @Override
-    public void copyTextureToBuffer(final GpuTexture source, final GpuBuffer destination, final long offset, final Runnable callback, final int mipLevel) {
-        this.copyTextureToBuffer(source, destination, offset, callback, mipLevel, 0, 0, source.getWidth(mipLevel), source.getHeight(mipLevel));
-    }
-
-    @Override
     public void copyTextureToBuffer(
-        final GpuTexture source, final GpuBuffer destination, final long offset, final Runnable callback, final int mipLevel,
-        final int x, final int y, final int width, final int height
+        final GpuTexture source, final GpuBuffer destination, final long offset, final int mipLevel, final int x, final int y, final int width,
+        final int height
     ) {
+        // 26.4 has no completion callback here: callers fence the submit and map the buffer when it has landed.
         this.checkNotInPass("copy from a texture");
         int bpp = source.getFormat() == com.mojang.renderpearl.api.GpuFormat.D32_FLOAT_S8_UINT ? 4 : source.getFormat().blockSize();
         MetalNative.blitTextureToBuffer(
             this.frame(), handle(source), mipLevel, x, y, width, height, ((MetalBuffer)destination).handle(), offset, (long)width * bpp
         );
-        this.queueForDestroy(callback::run);
     }
 
     @Override
